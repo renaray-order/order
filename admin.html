@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>點餐管理後台</title>
+<meta name="robots" content="noindex">
+<link rel="stylesheet" href="style.css">
+<style>
+.nav{display:flex;gap:6px;flex-wrap:wrap}
+.glist{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.gcard{background:var(--surface);border-radius:14px;box-shadow:var(--shadow);padding:14px;border-left:6px solid var(--c,var(--accent));display:flex;flex-direction:column;gap:6px}
+.gcard h3{margin:0;font-size:17px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+@media (max-width:640px){.stats{grid-template-columns:repeat(2,1fr)}}
+.stat{background:var(--surface-2);border-radius:12px;padding:10px 12px}
+.stat b{display:block;font-size:22px;font-variant-numeric:tabular-nums}
+.stat span{font-size:13px;color:var(--ink-soft)}
+.linkbox{display:flex;gap:8px;align-items:center;background:var(--accent-soft);border-radius:12px;padding:10px 12px;word-break:break-all}
+.linkbox code{flex:1;font-size:14px}
+.ed-sec{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px}
+.ed-sec > .row:first-child{margin-bottom:8px}
+.ed-row{display:grid;gap:8px;align-items:center;padding:8px 0;border-top:1px dashed var(--line)}
+.ed-row:first-of-type{border-top:0}
+.item-row{grid-template-columns:minmax(0,2fr) 90px minmax(0,1.2fr) auto}
+.cat-row{grid-template-columns:minmax(0,1fr) auto}
+.opt-row{grid-template-columns:minmax(0,1fr) 90px auto}
+@media (max-width:640px){.item-row{grid-template-columns:1fr 90px}.item-row .ctl{grid-column:1/-1}}
+.og-box{background:var(--surface-2);border-radius:10px;padding:10px;margin-top:10px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:13px;background:var(--surface)}
+.chip[aria-pressed=true]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.swatches{display:flex;gap:8px;flex-wrap:wrap}
+.sw{width:30px;height:30px;border-radius:50%;border:3px solid transparent;box-shadow:0 0 0 1px var(--line)}
+.sw[aria-pressed=true]{border-color:#fff;box-shadow:0 0 0 2px var(--ink)}
+.drop{border:2px dashed var(--line);border-radius:14px;padding:22px;text-align:center;color:var(--ink-soft);background:var(--surface-2)}
+.drop.over{border-color:var(--accent);background:var(--accent-soft)}
+.login{max-width:420px;margin:12vh auto 0;text-align:center}
+tr.paid td{color:var(--ink-soft)}
+pre.copy{white-space:pre-wrap;background:var(--surface-2);border-radius:10px;padding:10px;font-size:13px;max-height:260px;overflow:auto;font-family:var(--font)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand" id="brand">點餐管理後台<small>RenaRay 點餐</small></div>
+    <div class="row" id="userBox" hidden>
+      <nav class="nav tabs" id="nav">
+        <button type="button" data-view="groups" aria-pressed="true">團購</button>
+        <button type="button" data-view="menus" aria-pressed="false">菜單庫</button>
+        <button type="button" data-view="settings" aria-pressed="false">外觀設定</button>
+      </nav>
+      <button class="btn sm ghost" id="logoutBtn">登出</button>
+    </div>
+  </div>
+  <main id="main"><div class="empty">載入中…</div></main>
+</div>
+<dialog id="dlg"></dialog>
+<div class="toast" id="toast" hidden></div>
+
+<script type="module">
+import { $, $$, esc, money, uid, emptyMenu, priceLine, optText, orderTotal, splitBill, kitchenSummary,
+  fmtTime, toLocalInput, isOpen, normalizeMenu, AI_PROMPT } from "./core.js";
+
+const COLORS = ["#3E5C66", "#5E81AC", "#5E8F6E", "#B86B6E", "#D39361", "#8E7CA8", "#6E5E52", "#4A5361"];
+const main = $("#main");
+let fb, user, settings = {};
+let unsubs = [];
+const clearSubs = () => { unsubs.forEach((f) => f && f()); unsubs = []; };
+
+function toast(msg, ms = 2600) {
+  const t = $("#toast"); t.textContent = msg; t.hidden = false;
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), ms);
+}
+async function copy(text, okMsg = "已複製") {
+  try { await navigator.clipboard.writeText(text); toast(okMsg); }
+  catch { prompt("請手動複製：", text); }
+}
+const baseUrl = () => location.href.replace(/admin\.html.*$/, "").replace(/[?#].*$/, "");
+const orderUrl = (code) => `${baseUrl()}?g=${encodeURIComponent(code)}`;
+
+/* ================= 登入 ================= */
+async function boot() {
+  try { fb = await import("./fb.js"); }
+  catch (e) { main.innerHTML = `<div class="card login"><h2>載入失敗</h2><p class="muted">${esc(e.message)}</p></div>`; return; }
+  fb.onUser(async (u) => {
+    user = u;
+    if (!fb.isAdminUser(u)) return showLogin(u);
+    $("#userBox").hidden = false;
+    try { settings = await fb.getSettings(); } catch { settings = {}; }
+    applySettings();
+    route();
+  });
+  $("#logoutBtn").onclick = () => fb.logout();
+  $$("#nav button").forEach((b) => b.onclick = () => { location.hash = b.dataset.view; });
+  window.addEventListener("hashchange", () => fb.isAdminUser(user) && route());
+}
+function showLogin(u) {
+  clearSubs(); $("#userBox").hidden = true;
+  main.innerHTML = `<div class="card login">
+    <h2>點餐管理後台</h2>
+    ${u && !u.isAnonymous ? `<p class="muted">目前登入的 ${esc(u.email || "帳號")} 沒有管理權限。</p>` : `<p class="muted">請用團主的 Google 帳號登入。</p>`}
+    <button class="btn primary big" id="loginBtn">用 Google 帳號登入</button>
+  </div>`;
+  $("#loginBtn").onclick = async () => {
+    try { if (u) await fb.logout(); await fb.adminLogin(); }
+    catch (e) { if (e.code !== "auth/popup-closed-by-user") toast("登入失敗：" + (e.code || e.message), 5000); }
+  };
+}
+function applySettings() {
+  if (settings.color) document.documentElement.style.setProperty("--accent", settings.color);
+  $("#brand").innerHTML = `點餐管理後台<small>${esc(settings.title || "RenaRay 點餐")}</small>`;
+}
+
+function route() {
+  clearSubs();
+  const h = location.hash.replace("#", "");
+  const [view, arg] = h.split("/");
+  $$("#nav button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === (view || "groups").replace(/^(group|new)$/, "groups").replace(/^menu$/, "menus"))));
+  if (view === "group" && arg) return viewGroup(decodeURIComponent(arg));
+  if (view === "new") return viewNewGroup(arg ? decodeURIComponent(arg) : "");
+  if (view === "menus") return viewMenus();
+  if (view === "menu") return viewMenuEditor(arg ? decodeURIComponent(arg) : "");
+  if (view === "settings") return viewSettings();
+  return viewGroups();
+}
+const go = (h) => { if (location.hash === "#" + h) route(); else location.hash = h; };
+
+/* ================= 團購列表 ================= */
+async function viewGroups() {
+  main.innerHTML = `<div class="row" style="margin-bottom:12px"><h2 style="margin:0">團購</h2>
+    <button class="btn primary right" id="newBtn">＋ 開新團購</button></div><div id="gl"><div class="empty">載入中…</div></div>`;
+  $("#newBtn").onclick = () => go("new");
+  let groups;
+  try { groups = await fb.listGroups(); } catch (e) { $("#gl").innerHTML = errBox(e); return; }
+  if (!groups.length) { $("#gl").innerHTML = `<div class="card empty">還沒有任何團購，先到「菜單庫」建立菜單，再按「開新團購」。</div>`; return; }
+  const open = groups.filter((g) => isOpen(g)), past = groups.filter((g) => !isOpen(g));
+  const card = (g) => `<div class="gcard" style="--c:${esc(g.color || "var(--accent)")}">
+      <div class="row"><h3 class="grow">${esc(g.title || g.menu?.name || g.id)}</h3><span class="pill ${isOpen(g) ? "open" : "closed"}">${isOpen(g) ? "點餐中" : "已結束"}</span></div>
+      <div class="muted small">${esc(g.menu?.name || "")}　代碼 ${esc(g.id)}</div>
+      <div class="muted small">建立 ${fmtTime(g.createdAt)}${g.deadline ? "　截止 " + fmtTime(g.deadline) : ""}</div>
+      <div class="row" style="margin-top:4px"><button class="btn sm primary" data-open="${esc(g.id)}">管理／結算</button>
+        <button class="btn sm" data-copy="${esc(g.id)}">複製點餐連結</button>
+        <button class="btn sm" data-again="${esc(g.id)}">↺ 再開一次</button></div></div>`;
+  $("#gl").innerHTML = (open.length ? `<h3>點餐中</h3><div class="glist">${open.map(card).join("")}</div>` : "")
+    + (past.length ? `<h3>歷史團購</h3><div class="glist">${past.map(card).join("")}</div>` : "");
+  $$("[data-open]").forEach((b) => b.onclick = () => go("group/" + encodeURIComponent(b.dataset.open)));
+  $$("[data-copy]").forEach((b) => b.onclick = () => copy(orderUrl(b.dataset.copy), "已複製點餐連結"));
+  $$("[data-again]").forEach((b) => b.onclick = () => go("new/" + encodeURIComponent(b.dataset.again)));
+}
+const errBox = (e) => `<div class="card"><b>讀取失敗</b><p class="muted">${esc(e.code || e.message)}</p></div>`;
+
+/* ================= 開新團購 ================= */
+function suggestCode(name) {
+  const d = new Date(); const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}${p(d.getDate())}-${Math.random().toString(36).slice(2, 5)}`;
+}
+async function viewNewGroup(fromCode) {
+  main.innerHTML = `<div class="empty">載入中…</div>`;
+  let menus = [], from = null;
+  try { menus = await fb.listMenus(); if (fromCode) from = await fb.getGroup(fromCode); } catch (e) { main.innerHTML = errBox(e); return; }
+  if (!menus.length && !from) { main.innerHTML = `<div class="card"><h2>開新團購</h2><p class="muted">菜單庫還是空的，請先建立一份菜單。</p><button class="btn primary" id="toMenu">前往建立菜單</button></div>`; $("#toMenu").onclick = () => go("menu"); return; }
+  const now = new Date(); const dl = new Date(now); dl.setHours(now.getHours() < 10 ? 10 : now.getHours() + 1, 30, 0, 0);
+  let color = from?.color || settings.color || COLORS[0];
+  main.innerHTML = `<div class="card"><h2>${from ? "再開一次：" + esc(from.title || from.menu?.name) : "開新團購"}</h2>
+    <div class="stack">
+      ${from ? `<div class="muted">會沿用上次的菜單、客製化規則、分錢方式。也可以改選菜單庫裡的最新版本：</div>` : ""}
+      <div class="field"><label class="f">菜單</label><select id="menuSel">
+        ${from ? `<option value="__from">沿用上次的菜單（${esc(from.menu?.name || "")}）</option>` : ""}
+        ${menus.map((m) => `<option value="${esc(m.id)}">${esc(m.name || "未命名菜單")}　（${(m.items || []).length} 項）</option>`).join("")}
+      </select></div>
+      <div class="grid2">
+        <div class="field"><label class="f">團購標題（大家會看到）</label><input type="text" id="title" maxlength="40" placeholder="例如：週三下午茶" value="${esc(from?.title || "")}"></div>
+        <div class="field"><label class="f">截止時間</label><input type="datetime-local" id="deadline" value="${toLocalInput(dl.getTime())}"></div>
+      </div>
+      <div class="field"><label class="f">連結代碼（只能用英文小寫、數字和 -，會出現在網址最後面）</label>
+        <input type="text" id="code" maxlength="30" value="${suggestCode()}" pattern="[a-z0-9-]+">
+        <div class="muted small" id="codePrev"></div></div>
+      <div class="field"><label class="f">給大家的備註（選填）</label><textarea id="note" maxlength="300" placeholder="例如：11 點前繳錢給 4F 睿筠">${esc(from?.note || "")}</textarea></div>
+      <div class="grid3">
+        <div class="field"><label class="f">運費／外送費（元）</label><input type="number" id="fee" min="0" value="${from?.fee || 0}"></div>
+        <div class="field"><label class="f">折扣（元）</label><input type="number" id="discount" min="0" value="${from?.discount || 0}"></div>
+        <div class="field"><label class="f">分攤方式</label><select id="mode"><option value="equal">平均分攤</option><option value="ratio">依金額比例分攤</option></select></div>
+      </div>
+      <div class="field"><label class="f">這團的主題色</label><div class="swatches" id="sw"></div></div>
+      <div class="row"><button class="btn" id="cancel">取消</button><button class="btn primary big right" id="create">建立團購並產生連結</button></div>
+    </div></div>`;
+  if (from?.splitMode) $("#mode").value = from.splitMode;
+  const drawSw = () => { $("#sw").innerHTML = COLORS.map((c) => `<button type="button" class="sw" style="background:${c}" data-c="${c}" aria-pressed="${c === color}" aria-label="顏色 ${c}"></button>`).join("");
+    $$("#sw .sw").forEach((b) => b.onclick = () => { color = b.dataset.c; drawSw(); }); };
+  drawSw();
+  const prev = () => { $("#codePrev").textContent = "點餐網址：" + orderUrl($("#code").value.trim().toLowerCase()); };
+  $("#code").oninput = prev; prev();
+  $("#cancel").onclick = () => go("groups");
+  $("#create").onclick = async () => {
+    const code = $("#code").value.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{1,29}$/.test(code)) return toast("連結代碼請用 2～30 個英文小寫、數字或 -");
+    const sel = $("#menuSel").value;
+    let menu = sel === "__from" ? from.menu : menus.find((m) => m.id === sel);
+    if (!menu || !(menu.items || []).length) return toast("這份菜單沒有任何品項");
+    menu = JSON.parse(JSON.stringify(menu)); const menuId = sel === "__from" ? (from.menuId || "") : sel; delete menu.id; delete menu.updatedAt;
+    const dlv = $("#deadline").value ? new Date($("#deadline").value).getTime() : null;
+    const btn = $("#create"); btn.disabled = true;
+    try {
+      await fb.createGroup(code, {
+        title: $("#title").value.trim(), menu, menuId, deadline: dlv, status: "open", color,
+        note: $("#note").value.trim(), fee: +$("#fee").value || 0, discount: +$("#discount").value || 0, splitMode: $("#mode").value,
+      });
+      toast("團購已建立 🎉"); go("group/" + encodeURIComponent(code));
+    } catch (e) { toast(e.message || "建立失敗", 4000); btn.disabled = false; }
+  };
+}
+
+/* ================= 團購管理／結算 ================= */
+function viewGroup(code) {
+  main.innerHTML = `<div class="empty">載入中…</div>`;
+  let g = null, orders = [], tab = "sum";
+  const draw = () => {
+    if (!g) { main.innerHTML = `<div class="card">找不到這個團購。<button class="btn" onclick="location.hash='groups'">回列表</button></div>`; return; }
+    const m = g.menu || emptyMenu();
+    const open = isOpen(g);
+    // 依姓名合併
+    const byName = new Map();
+    for (const o of orders) {
+      const k = (o.name || "").trim(); const cur = byName.get(k) || { name: k, subtotal: 0, orders: [], paid: true };
+      cur.subtotal += orderTotal(m, o); cur.orders.push(o); cur.paid = cur.paid && !!o.paid; byName.set(k, cur);
+    }
+    const people = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name, "zh-Hant"));
+    const bill = splitBill(people, g.fee, g.discount, g.splitMode);
+    const kitchen = kitchenSummary(m, orders);
+    const qty = kitchen.reduce((s, k) => s + k.qty, 0);
+    const paidSum = bill.rows.filter((r) => r.paid).reduce((s, r) => s + r.pay, 0);
+    main.innerHTML = `
+      <div class="row" style="margin-bottom:10px"><button class="btn sm ghost" id="back">← 團購列表</button></div>
+      <div class="card">
+        <div class="row"><h2 class="grow" style="margin:0">${esc(g.title || m.name)}</h2><span class="pill ${open ? "open" : "closed"}">${open ? "點餐中" : "已結束"}</span></div>
+        <div class="muted" style="margin:4px 0 12px">${esc(m.name)}${m.phone ? "　☎ " + esc(m.phone) : ""}${g.deadline ? "　截止 " + fmtTime(g.deadline) : ""}</div>
+        <div class="linkbox"><code>${esc(orderUrl(code))}</code><button class="btn sm primary" id="copyLink">複製連結</button></div>
+        <div class="stats" style="margin-top:12px">
+          <div class="stat"><b>${people.length}</b><span>人訂購</span></div>
+          <div class="stat"><b>${qty}</b><span>份餐點</span></div>
+          <div class="stat"><b>${money(bill.total)}</b><span>應收總額</span></div>
+          <div class="stat"><b>${money(paidSum)}</b><span>已收</span></div>
+        </div>
+        <div class="row" style="margin-top:12px">
+          ${open ? `<button class="btn" id="closeG">停止收單</button>` : `<button class="btn" id="openG">重新開放點餐</button>`}
+          <button class="btn" id="setG">團購設定</button>
+          <button class="btn" id="soldG">售完／停售設定</button>
+          <button class="btn" id="exportX">匯出 Excel</button>
+          <button class="btn danger right" id="delG">刪除團購</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="tabs" id="gtabs">
+          <button type="button" data-t="sum" aria-pressed="${tab === "sum"}">叫餐彙總</button>
+          <button type="button" data-t="bill" aria-pressed="${tab === "bill"}">個人帳單</button>
+          <button type="button" data-t="detail" aria-pressed="${tab === "detail"}">訂單明細</button>
+        </div>
+        <div id="gbody" style="margin-top:12px"></div>
+      </div>`;
+    const body = $("#gbody");
+    if (tab === "sum") {
+      const text = `【${g.title || m.name}】${m.name}\n` + kitchen.map((k) => `${k.label}${k.opts ? "（" + k.opts + "）" : ""}${k.note ? " 備註:" + k.note : ""} × ${k.qty}`).join("\n") + `\n共 ${qty} 份，${money(bill.subtotal)}`;
+      body.innerHTML = kitchen.length ? `<div class="tbl-wrap"><table><thead><tr><th>品項</th><th>客製化／備註</th><th class="num">數量</th><th class="num">金額</th><th>訂購人</th></tr></thead><tbody>
+        ${kitchen.map((k) => `<tr><td><b>${esc(k.label)}</b></td><td class="muted">${esc(k.opts)}${k.note ? "<br>備註：" + esc(k.note) : ""}</td><td class="num"><b>${k.qty}</b></td><td class="num">${money(k.amount)}</td><td class="muted small">${esc(k.who.join("、"))}</td></tr>`).join("")}
+        <tr><td colspan="2"><b>合計</b></td><td class="num"><b>${qty}</b></td><td class="num"><b>${money(bill.subtotal)}</b></td><td></td></tr></tbody></table></div>
+        <h3>叫餐用文字（可直接貼給店家）</h3><pre class="copy">${esc(text)}</pre><button class="btn sm" id="copyK">複製叫餐文字</button>` : `<div class="empty">還沒有人點餐</div>`;
+      if (kitchen.length) $("#copyK").onclick = () => copy(text);
+    } else if (tab === "bill") {
+      const adjLabel = bill.adjTotal ? `${g.fee ? "運費 " + money(g.fee) : ""}${g.fee && g.discount ? "、" : ""}${g.discount ? "折扣 −" + money(g.discount) : ""}（${g.splitMode === "ratio" ? "依金額比例" : "平均"}分攤）` : "";
+      const text = `【${g.title || m.name}】應付金額\n` + bill.rows.map((r) => `${r.name}　${money(r.pay)}${r.paid ? "（已付）" : ""}`).join("\n") + `\n合計 ${money(bill.total)}${adjLabel ? "\n※ 含" + adjLabel : ""}`;
+      body.innerHTML = people.length ? `
+        ${adjLabel ? `<p class="muted" style="margin-top:0">已含${esc(adjLabel)}</p>` : ""}
+        <div class="tbl-wrap"><table><thead><tr><th>付款</th><th>姓名</th><th class="num">餐點</th>${bill.adjTotal ? `<th class="num">分攤</th>` : ""}<th class="num">應付</th></tr></thead><tbody>
+        ${bill.rows.map((r, i) => `<tr class="${r.paid ? "paid" : ""}"><td><label class="check"><input type="checkbox" data-paid="${i}" ${r.paid ? "checked" : ""}></label></td>
+          <td>${esc(r.name)}</td><td class="num">${money(r.subtotal)}</td>${bill.adjTotal ? `<td class="num">${r.adj > 0 ? "+" : ""}${money(r.adj).replace("$-", "−$")}</td>` : ""}<td class="num"><b>${money(r.pay)}</b></td></tr>`).join("")}
+        <tr><td></td><td><b>合計</b></td><td class="num">${money(bill.subtotal)}</td>${bill.adjTotal ? `<td class="num">${money(bill.adjTotal)}</td>` : ""}<td class="num"><b>${money(bill.total)}</b></td></tr></tbody></table></div>
+        <p class="muted small">已收 ${money(paidSum)}，未收 ${money(bill.total - paidSum)}。勾選代表已付款，同事那邊也會看到「已付款」。</p>
+        <h3>收款用文字（可貼到 LINE）</h3><pre class="copy">${esc(text)}</pre><button class="btn sm" id="copyB">複製收款文字</button>` : `<div class="empty">還沒有人點餐</div>`;
+      $$("[data-paid]", body).forEach((cb) => cb.onchange = async () => {
+        const r = bill.rows[+cb.dataset.paid];
+        try { await Promise.all(r.orders.map((o) => fb.setPaid(code, o.id, cb.checked))); } catch (e) { toast("更新失敗：" + (e.code || e.message)); cb.checked = !cb.checked; }
+      });
+      if (people.length) $("#copyB").onclick = () => copy(text);
+    } else {
+      body.innerHTML = orders.length ? [...orders].sort((a, b) => a.createdAt - b.createdAt).map((o) => `
+        <div style="border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:10px">
+          <div class="row"><b>${esc(o.name)}</b><span class="muted small">${fmtTime(o.updatedAt || o.createdAt)}</span><span class="pill ${o.paid ? "paid" : "unpaid"}">${o.paid ? "已付款" : "未付款"}</span>
+            <b class="right">${money(orderTotal(m, o))}</b><button class="btn sm danger" data-del="${o.id}">刪除</button></div>
+          ${(o.items || []).map((l) => { const p = priceLine(m, l); return `<div class="muted small">・${esc(p.label)} × ${p.qty}${p.opts.length ? "（" + esc(optText(p.opts)) + "）" : ""}${p.note ? "　備註：" + esc(p.note) : ""}　${money(p.subtotal)}</div>`; }).join("")}
+        </div>`).join("") : `<div class="empty">還沒有人點餐</div>`;
+      $$("[data-del]", body).forEach((b) => b.onclick = async () => { if (confirm("確定刪除這筆訂單？")) { try { await fb.deleteOrder(code, b.dataset.del); toast("已刪除"); } catch (e) { toast("刪除失敗"); } } });
+    }
+    $("#back").onclick = () => go("groups");
+    $("#copyLink").onclick = () => copy(orderUrl(code), "已複製點餐連結");
+    $$("#gtabs button").forEach((b) => b.onclick = () => { tab = b.dataset.t; draw(); });
+    const cg = $("#closeG"); if (cg) cg.onclick = () => fb.updateGroup(code, { status: "closed" }).then(() => toast("已停止收單"));
+    const og = $("#openG"); if (og) og.onclick = () => {
+      const patch = { status: "open" };
+      if (g.deadline && g.deadline < Date.now()) { const d = new Date(); d.setMinutes(d.getMinutes() + 30); patch.deadline = d.getTime(); }
+      fb.updateGroup(code, patch).then(() => toast(patch.deadline ? "已重新開放，截止時間延後到 30 分鐘後" : "已重新開放"));
+    };
+    $("#setG").onclick = () => groupSettings(code, g);
+    $("#soldG").onclick = () => soldOutDialog(code, g);
+    $("#exportX").onclick = () => exportExcel(g, people, bill, kitchen, orders);
+    $("#delG").onclick = async () => {
+      if (!confirm(`確定要刪除「${g.title || m.name}」嗎？\n所有訂單都會一起刪除，而且無法復原。`)) return;
+      try { await fb.deleteGroup(code); toast("已刪除"); go("groups"); } catch (e) { toast("刪除失敗：" + (e.code || e.message)); }
+    };
+  };
+  unsubs.push(fb.watchGroup(code, (x) => { g = x; draw(); }));
+  unsubs.push(fb.watchOrders(code, (list) => { orders = list; draw(); }, (e) => toast("讀取訂單失敗：" + (e.code || e.message), 5000)));
+}
+
+function groupSettings(code, g) {
+  const d = $("#dlg"); let color = g.color || COLORS[0];
+  d.innerHTML = `<form method="dialog"><div class="dlg-head"><h3 class="grow">團購設定</h3><button class="btn ghost" value="x">✕</button></div>
+    <div class="dlg-body stack">
+      <div class="field"><label class="f">標題</label><input type="text" id="s_title" value="${esc(g.title || "")}"></div>
+      <div class="field"><label class="f">截止時間</label><input type="datetime-local" id="s_dl" value="${g.deadline ? toLocalInput(g.deadline) : ""}"></div>
+      <div class="field"><label class="f">給大家的備註</label><textarea id="s_note">${esc(g.note || "")}</textarea></div>
+      <div class="grid3">
+        <div class="field"><label class="f">運費（元）</label><input type="number" id="s_fee" min="0" value="${g.fee || 0}"></div>
+        <div class="field"><label class="f">折扣（元）</label><input type="number" id="s_dis" min="0" value="${g.discount || 0}"></div>
+        <div class="field"><label class="f">分攤方式</label><select id="s_mode"><option value="equal">平均分攤</option><option value="ratio">依金額比例</option></select></div>
+      </div>
+      <div class="field"><label class="f">主題色</label><div class="swatches" id="s_sw"></div></div>
+    </div>
+    <div class="dlg-foot"><button class="btn" value="x">取消</button><button type="button" class="btn primary" id="s_save">儲存</button></div></form>`;
+  $("#s_mode", d).value = g.splitMode || "equal";
+  const drawSw = () => { $("#s_sw", d).innerHTML = COLORS.map((c) => `<button type="button" class="sw" style="background:${c}" data-c="${c}" aria-pressed="${c === color}"></button>`).join("");
+    $$(".sw", d).forEach((b) => b.onclick = () => { color = b.dataset.c; drawSw(); }); };
+  drawSw();
+  $("#s_save", d).onclick = async () => {
+    try {
+      await fb.updateGroup(code, { title: $("#s_title", d).value.trim(), deadline: $("#s_dl", d).value ? new Date($("#s_dl", d).value).getTime() : null,
+        note: $("#s_note", d).value.trim(), fee: +$("#s_fee", d).value || 0, discount: +$("#s_dis", d).value || 0, splitMode: $("#s_mode", d).value, color });
+      d.close(); toast("已儲存");
+    } catch (e) { toast("儲存失敗：" + (e.code || e.message)); }
+  };
+  d.showModal();
+}
+
+function soldOutDialog(code, g) {
+  const d = $("#dlg"); const m = JSON.parse(JSON.stringify(g.menu));
+  d.innerHTML = `<form method="dialog"><div class="dlg-head"><h3 class="grow">售完／停售</h3><button class="btn ghost" value="x">✕</button></div>
+    <div class="dlg-body"><p class="muted" style="margin-top:0">勾選的品項，同事那邊會顯示「已售完」、不能點。只影響這一團，不會改到菜單庫。</p>
+      ${m.categories.map((c) => `<h3>${esc(c.name)}</h3>` + m.items.filter((i) => i.categoryId === c.id).map((i) => `<label class="check" style="display:flex;padding:4px 0"><input type="checkbox" data-i="${i.id}" ${i.soldOut ? "checked" : ""}> ${esc(i.name)} <span class="muted small">${money(i.price)}</span></label>`).join("")).join("")}
+    </div><div class="dlg-foot"><button class="btn" value="x">取消</button><button type="button" class="btn primary" id="so_save">儲存</button></div></form>`;
+  $("#so_save", d).onclick = async () => {
+    $$("[data-i]", d).forEach((cb) => { const it = m.items.find((i) => i.id === cb.dataset.i); if (it) it.soldOut = cb.checked; });
+    try { await fb.updateGroup(code, { menu: m }); d.close(); toast("已更新"); } catch (e) { toast("儲存失敗：" + (e.code || e.message)); }
+  };
+  d.showModal();
+}
+
+async function exportExcel(g, people, bill, kitchen, orders) {
+  try {
+    if (!window.XLSX) await new Promise((res, rej) => { const s = document.createElement("script"); s.src = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+  } catch { return toast("Excel 元件載入失敗，請檢查網路"); }
+  const m = g.menu; const X = window.XLSX; const wb = X.utils.book_new();
+  const s1 = [["品項", "客製化", "備註", "數量", "金額", "訂購人"], ...kitchen.map((k) => [k.label, k.opts, k.note || "", k.qty, k.amount, k.who.join("、")]),
+    ["合計", "", "", kitchen.reduce((s, k) => s + k.qty, 0), bill.subtotal, ""]];
+  const s2 = [["姓名", "餐點金額", "運費／折扣分攤", "應付金額", "已付款"], ...bill.rows.map((r) => [r.name, r.subtotal, r.adj, r.pay, r.paid ? "是" : "否"]),
+    ["合計", bill.subtotal, bill.adjTotal, bill.total, ""]];
+  const s3 = [["送出時間", "姓名", "品項", "客製化", "備註", "數量", "單價", "小計", "已付款"]];
+  for (const o of [...orders].sort((a, b) => a.createdAt - b.createdAt)) for (const l of o.items || []) {
+    const p = priceLine(m, l); s3.push([fmtTime(o.updatedAt || o.createdAt), o.name, p.label, optText(p.opts), p.note || "", p.qty, p.unit, p.subtotal, o.paid ? "是" : "否"]);
+  }
+  const add = (rows, name, widths) => { const ws = X.utils.aoa_to_sheet(rows); ws["!cols"] = widths.map((w) => ({ wch: w })); X.utils.book_append_sheet(wb, ws, name); };
+  add(s1, "叫餐彙總", [24, 30, 16, 8, 10, 40]); add(s2, "個人帳單", [16, 12, 16, 12, 8]); add(s3, "訂單明細", [14, 14, 24, 30, 16, 8, 8, 10, 8]);
+  const d = new Date(g.createdAt || Date.now());
+  X.writeFile(wb, `${(g.title || m.name || "團購").replace(/[\\/:*?"<>|]/g, "")}_${d.getMonth() + 1}月${d.getDate()}日.xlsx`);
+}
+
+/* ================= 菜單庫 ================= */
+async function viewMenus() {
+  main.innerHTML = `<div class="row" style="margin-bottom:12px"><h2 style="margin:0">菜單庫</h2><button class="btn primary right" id="newM">＋ 新增菜單</button></div><div id="ml"><div class="empty">載入中…</div></div>`;
+  $("#newM").onclick = () => go("menu");
+  let menus; try { menus = await fb.listMenus(); } catch (e) { $("#ml").innerHTML = errBox(e); return; }
+  $("#ml").innerHTML = menus.length ? `<div class="glist">${menus.map((m) => `<div class="gcard"><h3>${esc(m.name || "未命名菜單")}</h3>
+    <div class="muted small">${(m.categories || []).length} 個分類、${(m.items || []).length} 個品項、${(m.optionGroups || []).length} 組客製化規則</div>
+    <div class="muted small">更新 ${fmtTime(m.updatedAt)}</div>
+    <div class="row"><button class="btn sm primary" data-ed="${m.id}">編輯</button><button class="btn sm" data-dup="${m.id}">複製一份</button><button class="btn sm danger" data-rm="${m.id}">刪除</button></div></div>`).join("")}</div>`
+    : `<div class="card empty">還沒有菜單。按「新增菜單」，可以上傳菜單照片讓 AI 自動建立。</div>`;
+  $$("[data-ed]").forEach((b) => b.onclick = () => go("menu/" + b.dataset.ed));
+  $$("[data-dup]").forEach((b) => b.onclick = async () => { const m = menus.find((x) => x.id === b.dataset.dup); const c = JSON.parse(JSON.stringify(m)); delete c.id; c.name += "（副本）"; await fb.saveMenu(c); viewMenus(); });
+  $$("[data-rm]").forEach((b) => b.onclick = async () => { const m = menus.find((x) => x.id === b.dataset.rm); if (confirm(`確定刪除菜單「${m.name}」？\n已經開過的團購不受影響。`)) { await fb.deleteMenu(m.id); viewMenus(); } });
+}
+
+/* ================= 菜單編輯器 ================= */
+async function viewMenuEditor(id) {
+  let menu = emptyMenu();
+  if (id) {
+    main.innerHTML = `<div class="empty">載入中…</div>`;
+    try { const all = await fb.listMenus(); const f = all.find((m) => m.id === id); if (f) menu = f; } catch (e) { main.innerHTML = errBox(e); return; }
+  }
+  let dirty = false;
+  const mark = () => { dirty = true; };
+  const draw = () => {
+    main.innerHTML = `
+      <div class="row" style="margin-bottom:10px"><button class="btn sm ghost" id="back">← 菜單庫</button>
+        <button class="btn primary right" id="saveM">儲存菜單</button></div>
+      <div class="card">
+        <h2>${id ? "編輯菜單" : "新增菜單"}</h2>
+        <div class="row" style="gap:8px;margin-bottom:12px">
+          <button class="btn" id="aiBtn">📷 上傳菜單，AI 自動辨識</button>
+          <button class="btn" id="pasteBtn">貼上整理好的菜單文字</button>
+        </div>
+        <div class="grid3">
+          <div class="field"><label class="f">店名</label><input type="text" data-k="name" value="${esc(menu.name)}" placeholder="例如：50嵐"></div>
+          <div class="field"><label class="f">電話</label><input type="text" data-k="phone" value="${esc(menu.phone)}"></div>
+          <div class="field"><label class="f">備註（例如：滿 300 外送）</label><input type="text" data-k="note" value="${esc(menu.note)}"></div>
+        </div>
+      </div>
+
+      <div class="card"><div class="row"><h2 class="grow" style="margin:0">分類</h2><button class="btn sm" id="addCat">＋ 分類</button></div>
+        <div class="muted small">分類會變成點餐頁上方的頁籤，順序可以用 ↑↓ 調整。</div>
+        ${menu.categories.map((c, i) => `<div class="ed-row cat-row"><input type="text" data-cat="${i}" value="${esc(c.name)}">
+          <div class="row" style="gap:4px"><button class="btn sm ghost" data-cup="${i}" aria-label="上移">↑</button><button class="btn sm ghost" data-cdn="${i}" aria-label="下移">↓</button><button class="btn sm ghost danger" data-crm="${i}">刪除</button></div></div>`).join("") || `<div class="empty">還沒有分類</div>`}
+      </div>
+
+      <div class="card"><div class="row"><h2 class="grow" style="margin:0">客製化規則</h2><button class="btn sm" id="addOG">＋ 規則</button></div>
+        <div class="muted small">例如甜度、冰塊、加料、辣度、套餐升級。建立後，在下面的品項勾選要套用哪些規則。</div>
+        ${menu.optionGroups.map((g, gi) => `<div class="og-box">
+          <div class="grid3">
+            <div class="field"><label class="f">規則名稱</label><input type="text" data-ogn="${gi}" value="${esc(g.name)}" placeholder="例如：甜度"></div>
+            <div class="field"><label class="f">選法</label><select data-ogt="${gi}"><option value="single" ${g.type !== "multi" ? "selected" : ""}>單選</option><option value="multi" ${g.type === "multi" ? "selected" : ""}>可複選</option></select></div>
+            <div class="field"><label class="f">${g.type === "multi" ? "最多選幾項（0 = 不限）" : "　"}</label>
+              ${g.type === "multi" ? `<input type="number" min="0" data-ogm="${gi}" value="${g.max || 0}">` : ""}</div>
+          </div>
+          <div class="row" style="margin-top:6px"><label class="check"><input type="checkbox" data-ogr="${gi}" ${g.required ? "checked" : ""}> 必選</label>
+            <button class="btn sm ghost danger right" data-ogrm="${gi}">刪除這個規則</button></div>
+          ${g.options.map((o, oi) => `<div class="ed-row opt-row"><input type="text" data-on="${gi}:${oi}" value="${esc(o.name)}" placeholder="選項，例如：半糖">
+            <input type="number" data-op="${gi}:${oi}" value="${o.price || 0}" title="加價（元）" aria-label="加價">
+            <button class="btn sm ghost danger" data-orm="${gi}:${oi}" aria-label="刪除選項">✕</button></div>`).join("")}
+          <button class="btn sm" data-oadd="${gi}" style="margin-top:6px">＋ 選項</button><span class="muted small">　數字欄位是加價金額，不加價填 0</span>
+        </div>`).join("") || `<div class="empty">還沒有客製化規則</div>`}
+      </div>
+
+      <div class="card"><div class="row"><h2 class="grow" style="margin:0">品項（${menu.items.length}）</h2><button class="btn sm" id="addItem">＋ 品項</button></div>
+        ${menu.categories.length ? "" : `<div class="muted small">請先建立分類。</div>`}
+        ${menu.items.map((it, ii) => `<div class="ed-row item-row">
+          <input type="text" data-in="${ii}" value="${esc(it.name)}" placeholder="品名">
+          <input type="number" data-ip="${ii}" value="${it.price}" min="0" aria-label="價格">
+          <select data-ic="${ii}">${menu.categories.map((c) => `<option value="${c.id}" ${c.id === it.categoryId ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>
+          <div class="row ctl" style="gap:4px"><button class="btn sm ghost" data-iup="${ii}" aria-label="上移">↑</button><button class="btn sm ghost danger" data-irm="${ii}">刪除</button></div>
+          <div style="grid-column:1/-1" class="row">
+            <input type="text" data-id="${ii}" value="${esc(it.desc || "")}" placeholder="說明（選填）" style="max-width:260px">
+            ${menu.optionGroups.length ? `<span class="muted small">套用規則：</span><span class="chips">${menu.optionGroups.map((g) => `<button type="button" class="chip" data-ig="${ii}:${g.id}" aria-pressed="${(it.optionGroupIds || []).includes(g.id)}">${esc(g.name || "未命名")}</button>`).join("")}</span>` : ""}
+          </div></div>`).join("") || `<div class="empty">還沒有品項</div>`}
+        ${menu.optionGroups.length && menu.items.length ? `<div class="row" style="margin-top:10px"><span class="muted small">快速套用：</span>${menu.optionGroups.map((g) => `<button class="btn sm" data-allg="${g.id}">全部品項套用「${esc(g.name)}」</button>`).join("")}</div>` : ""}
+      </div>
+      <div class="row" style="margin-top:16px"><button class="btn primary big right" id="saveM2">儲存菜單</button></div>`;
+
+    $$("[data-k]").forEach((el) => el.oninput = () => { menu[el.dataset.k] = el.value; mark(); });
+    $("#addCat").onclick = () => { menu.categories.push({ id: uid("c"), name: "新分類" }); mark(); draw(); };
+    $$("[data-cat]").forEach((el) => el.oninput = () => { menu.categories[+el.dataset.cat].name = el.value; mark(); });
+    const mv = (arr, i, d) => { const j = i + d; if (j < 0 || j >= arr.length) return; [arr[i], arr[j]] = [arr[j], arr[i]]; mark(); draw(); };
+    $$("[data-cup]").forEach((b) => b.onclick = () => mv(menu.categories, +b.dataset.cup, -1));
+    $$("[data-cdn]").forEach((b) => b.onclick = () => mv(menu.categories, +b.dataset.cdn, 1));
+    $$("[data-crm]").forEach((b) => b.onclick = () => {
+      const c = menu.categories[+b.dataset.crm]; const n = menu.items.filter((i) => i.categoryId === c.id).length;
+      if (n && !confirm(`「${c.name}」底下還有 ${n} 個品項，刪除分類會一起刪除這些品項，確定嗎？`)) return;
+      menu.items = menu.items.filter((i) => i.categoryId !== c.id); menu.categories.splice(+b.dataset.crm, 1); mark(); draw();
+    });
+    $("#addOG").onclick = () => { menu.optionGroups.push({ id: uid("g"), name: "", type: "single", required: false, max: 1, options: [{ id: uid("o"), name: "", price: 0 }] }); mark(); draw(); };
+    const og = (k) => menu.optionGroups[+k];
+    $$("[data-ogn]").forEach((el) => el.oninput = () => { og(el.dataset.ogn).name = el.value; mark(); });
+    $$("[data-ogt]").forEach((el) => el.onchange = () => { og(el.dataset.ogt).type = el.value; og(el.dataset.ogt).max = el.value === "multi" ? 0 : 1; mark(); draw(); });
+    $$("[data-ogm]").forEach((el) => el.oninput = () => { og(el.dataset.ogm).max = +el.value || 0; mark(); });
+    $$("[data-ogr]").forEach((el) => el.onchange = () => { og(el.dataset.ogr).required = el.checked; mark(); });
+    $$("[data-ogrm]").forEach((b) => b.onclick = () => { const g = og(b.dataset.ogrm); if (!confirm(`刪除規則「${g.name}」？`)) return;
+      menu.items.forEach((i) => i.optionGroupIds = (i.optionGroupIds || []).filter((x) => x !== g.id)); menu.optionGroups.splice(+b.dataset.ogrm, 1); mark(); draw(); });
+    const op = (k) => { const [a, b] = k.split(":").map(Number); return menu.optionGroups[a].options[b]; };
+    $$("[data-on]").forEach((el) => el.oninput = () => { op(el.dataset.on).name = el.value; mark(); });
+    $$("[data-op]").forEach((el) => el.oninput = () => { op(el.dataset.op).price = +el.value || 0; mark(); });
+    $$("[data-orm]").forEach((b) => b.onclick = () => { const [a, c] = b.dataset.orm.split(":").map(Number); menu.optionGroups[a].options.splice(c, 1); mark(); draw(); });
+    $$("[data-oadd]").forEach((b) => b.onclick = () => { og(b.dataset.oadd).options.push({ id: uid("o"), name: "", price: 0 }); mark(); draw();
+      const ins = $$(`[data-on^="${b.dataset.oadd}:"]`); ins[ins.length - 1]?.focus(); });
+    $("#addItem").onclick = () => {
+      if (!menu.categories.length) menu.categories.push({ id: uid("c"), name: "其他" });
+      const last = menu.items[menu.items.length - 1];
+      menu.items.push({ id: uid("i"), name: "", price: 0, categoryId: last?.categoryId || menu.categories[0].id, desc: "", optionGroupIds: last ? [...(last.optionGroupIds || [])] : [], soldOut: false });
+      mark(); draw(); const ins = $$("[data-in]"); ins[ins.length - 1]?.focus();
+    };
+    const it = (k) => menu.items[+k];
+    $$("[data-in]").forEach((el) => el.oninput = () => { it(el.dataset.in).name = el.value; mark(); });
+    $$("[data-ip]").forEach((el) => el.oninput = () => { it(el.dataset.ip).price = +el.value || 0; mark(); });
+    $$("[data-id]").forEach((el) => el.oninput = () => { it(el.dataset.id).desc = el.value; mark(); });
+    $$("[data-ic]").forEach((el) => el.onchange = () => { it(el.dataset.ic).categoryId = el.value; mark(); });
+    $$("[data-iup]").forEach((b) => b.onclick = () => mv(menu.items, +b.dataset.iup, -1));
+    $$("[data-irm]").forEach((b) => b.onclick = () => { menu.items.splice(+b.dataset.irm, 1); mark(); draw(); });
+    $$("[data-ig]").forEach((b) => b.onclick = () => { const [i, g] = b.dataset.ig.split(":"); const arr = it(i).optionGroupIds ||= [];
+      const k = arr.indexOf(g); if (k >= 0) arr.splice(k, 1); else arr.push(g); b.setAttribute("aria-pressed", String(k < 0)); mark(); });
+    $$("[data-allg]").forEach((b) => b.onclick = () => { menu.items.forEach((i) => { i.optionGroupIds ||= []; if (!i.optionGroupIds.includes(b.dataset.allg)) i.optionGroupIds.push(b.dataset.allg); }); mark(); draw(); });
+    $("#back").onclick = () => { if (dirty && !confirm("還沒儲存，確定離開？")) return; go("menus"); };
+    const save = async () => {
+      const problems = [];
+      if (!menu.name.trim()) problems.push("請填店名");
+      menu.items.forEach((i, k) => { if (!i.name.trim()) problems.push(`第 ${k + 1} 個品項沒有品名`); });
+      menu.optionGroups.forEach((g) => { if (!g.name.trim()) problems.push("有客製化規則沒有名稱"); g.options = g.options.filter((o) => o.name.trim()); if (!g.options.length) problems.push(`規則「${g.name || "未命名"}」沒有任何選項`); });
+      if (problems.length) return toast(problems[0], 4000);
+      try { const newId = await fb.saveMenu(menu); dirty = false; toast("菜單已儲存 ✅"); if (!id) go("menu/" + newId); else { menu.id = id; } }
+      catch (e) { toast("儲存失敗：" + (e.code || e.message), 5000); }
+    };
+    $("#saveM").onclick = save; $("#saveM2").onclick = save;
+    $("#aiBtn").onclick = () => aiDialog((m) => { mergeImported(m); draw(); });
+    $("#pasteBtn").onclick = () => pasteDialog((m) => { mergeImported(m); draw(); });
+  };
+  const mergeImported = (m) => {
+    const hasData = menu.items.length;
+    if (hasData && !confirm("要取代目前的菜單內容嗎？\n按「確定」取代；按「取消」則把辨識結果加到現有菜單後面。")) {
+      menu.categories.push(...m.categories); menu.optionGroups.push(...m.optionGroups); menu.items.push(...m.items);
+      if (!menu.name) menu.name = m.name;
+    } else { const keepId = menu.id; menu = { ...m, id: keepId, name: m.name || menu.name, phone: m.phone || menu.phone, note: m.note || menu.note }; }
+    mark(); toast(`已匯入 ${m.items.length} 個品項，請檢查後按「儲存菜單」`, 4000);
+  };
+  draw();
+}
+
+function aiDialog(onDone) {
+  const d = $("#dlg"); let files = [];
+  d.innerHTML = `<form method="dialog"><div class="dlg-head"><h3 class="grow">上傳菜單，AI 自動辨識</h3><button class="btn ghost" value="x">✕</button></div>
+    <div class="dlg-body stack">
+      <label class="drop" id="drop"><input type="file" id="file" accept="image/*,application/pdf" multiple hidden>
+        <div style="font-size:30px">📷</div><div>點這裡選擇菜單照片或 PDF<br><span class="small">可以一次選好幾張，例如正反面</span></div></label>
+      <div id="flist" class="muted small"></div>
+      <div class="muted small">辨識大約需要 10～40 秒。AI 偶爾會看錯，匯入後請檢查價格和品名。</div>
+      <div id="aiErr" class="small" style="color:var(--danger)"></div>
+    </div>
+    <div class="dlg-foot"><button class="btn" value="x">取消</button><button type="button" class="btn primary" id="go" disabled>開始辨識</button></div></form>`;
+  const showFiles = () => { $("#flist", d).textContent = files.map((f) => `${f.name}（${Math.round(f.size / 1024)} KB）`).join("、"); $("#go", d).disabled = !files.length; };
+  $("#file", d).onchange = (e) => { files = [...e.target.files]; showFiles(); };
+  const drop = $("#drop", d);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); files = [...e.dataTransfer.files].filter((f) => /^image\/|pdf$/.test(f.type)); showFiles(); };
+  $("#go", d).onclick = async () => {
+    const big = files.reduce((s, f) => s + f.size, 0);
+    if (big > 15 * 1024 * 1024) return ($("#aiErr", d).textContent = "檔案太大了（超過 15 MB），請縮小照片或分次上傳。");
+    const btn = $("#go", d); btn.disabled = true; btn.textContent = "辨識中…"; $("#aiErr", d).textContent = "";
+    try {
+      const models = (settings.aiModel ? [settings.aiModel] : []).concat(["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+      const { text } = await fb.aiReadMenu(files, AI_PROMPT, [...new Set(models)]);
+      const json = JSON.parse(text.replace(/^```(json)?|```$/g, "").trim());
+      const m = normalizeMenu(json);
+      if (!m.items.length) throw new Error("沒有辨識到任何品項");
+      d.close(); onDone(m);
+    } catch (e) {
+      console.error(e);
+      const msg = String(e.message || e);
+      $("#aiErr", d).innerHTML = /app.?check|attestation|403|permission/i.test(msg)
+        ? "AI 辨識被 Firebase 的安全驗證（App Check）擋下了。請先改用「貼上整理好的菜單文字」，或把菜單傳給 Claude 轉換。"
+        : /quota|429|exhausted/i.test(msg) ? "今天的免費辨識次數用完了，明天再試，或改用「貼上整理好的菜單文字」。"
+        : "辨識失敗：" + esc(msg.slice(0, 200));
+      btn.disabled = false; btn.textContent = "再試一次";
+    }
+  };
+  d.showModal();
+}
+
+function pasteDialog(onDone) {
+  const d = $("#dlg");
+  d.innerHTML = `<form method="dialog"><div class="dlg-head"><h3 class="grow">貼上整理好的菜單文字</h3><button class="btn ghost" value="x">✕</button></div>
+    <div class="dlg-body stack"><div class="muted small">把 Claude（或其他 AI）轉好的菜單 JSON 文字整段貼上。需要轉換格式時，把菜單照片傳給 Claude，說「幫我轉成點餐系統的菜單格式」即可。</div>
+      <textarea id="pj" style="min-height:220px;font-family:monospace;font-size:13px" placeholder='{"name":"店名","items":[...]}'></textarea>
+      <div id="pErr" class="small" style="color:var(--danger)"></div>
+      <details><summary class="muted small">AI 用的轉換指令（可以複製給其他 AI 使用）</summary><pre class="copy">${esc(AI_PROMPT)}</pre><button type="button" class="btn sm" id="cpP">複製指令</button></details></div>
+    <div class="dlg-foot"><button class="btn" value="x">取消</button><button type="button" class="btn primary" id="pGo">匯入</button></div></form>`;
+  $("#cpP", d).onclick = () => copy(AI_PROMPT);
+  $("#pGo", d).onclick = () => {
+    try {
+      const txt = $("#pj", d).value.trim().replace(/^```(json)?|```$/g, "").trim();
+      const m = normalizeMenu(JSON.parse(txt));
+      if (!m.items.length) throw new Error("沒有找到任何品項");
+      d.close(); onDone(m);
+    } catch (e) { $("#pErr", d).textContent = "格式不正確：" + e.message; }
+  };
+  d.showModal();
+}
+
+/* ================= 外觀設定 ================= */
+function viewSettings() {
+  let color = settings.color || COLORS[0];
+  main.innerHTML = `<div class="card"><h2>外觀設定</h2><div class="stack">
+    <div class="field"><label class="f">系統名稱（顯示在後台左上角）</label><input type="text" id="st_title" value="${esc(settings.title || "RenaRay 點餐")}"></div>
+    <div class="field"><label class="f">預設主題色（開新團購時預設使用，每一團可以另外換色）</label><div class="swatches" id="st_sw"></div></div>
+    <div class="field"><label class="f">AI 模型（進階，留空使用預設）</label><input type="text" id="st_ai" value="${esc(settings.aiModel || "")}" placeholder="gemini-3.8-flash"></div>
+    <div class="row"><button class="btn primary right" id="st_save">儲存</button></div></div></div>
+    <div class="card"><h2>常用網址</h2>
+      <div class="muted small">後台（這一頁，建議加入書籤）</div><div class="linkbox"><code>${esc(baseUrl() + "admin.html")}</code></div>
+      <div class="muted small" style="margin-top:10px">轉盤抽籤</div><div class="linkbox"><code>${esc(baseUrl().replace(/order\/$/, "wheel/"))}</code></div></div>`;
+  const drawSw = () => { $("#st_sw").innerHTML = COLORS.map((c) => `<button type="button" class="sw" style="background:${c}" data-c="${c}" aria-pressed="${c === color}"></button>`).join("");
+    $$("#st_sw .sw").forEach((b) => b.onclick = () => { color = b.dataset.c; drawSw(); }); };
+  drawSw();
+  $("#st_save").onclick = async () => {
+    const data = { title: $("#st_title").value.trim(), color, aiModel: $("#st_ai").value.trim() };
+    try { await fb.saveSettings(data); settings = { ...settings, ...data }; applySettings(); toast("已儲存"); } catch (e) { toast("儲存失敗：" + (e.code || e.message)); }
+  };
+}
+
+boot();
+</script>
+</body>
+</html>

@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>線上點餐</title>
+<link rel="stylesheet" href="style.css">
+<style>
+.hero{background:var(--accent);color:var(--accent-ink);border-radius:18px;padding:18px 18px 16px;box-shadow:var(--shadow)}
+.hero h1{margin:0;font-size:24px;line-height:1.3}
+.hero .meta{opacity:.9;font-size:14px;margin-top:4px}
+.hero .note{margin-top:10px;background:rgba(255,255,255,.16);border-radius:10px;padding:8px 10px;font-size:14px;white-space:pre-wrap}
+.countdown{display:inline-block;margin-top:10px;background:rgba(255,255,255,.2);border-radius:999px;padding:3px 12px;font-size:14px;font-variant-numeric:tabular-nums}
+.who{margin-top:16px}
+.cats{position:sticky;top:0;z-index:5;background:var(--bg);padding:10px 0 6px;margin-top:6px}
+.cat-title{margin:18px 2px 8px;font-size:16px;color:var(--ink-soft);font-weight:700;scroll-margin-top:60px}
+.items{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
+.item{background:var(--surface);border:1px solid transparent;border-radius:14px;padding:12px 14px;box-shadow:var(--shadow);text-align:left;
+  display:flex;flex-direction:column;gap:4px;min-height:74px}
+.item:hover{border-color:var(--accent)}
+.item .nm{font-weight:600}
+.item .pr{color:var(--accent);font-weight:700;font-variant-numeric:tabular-nums}
+.item .ds{color:var(--ink-soft);font-size:13px}
+.item.soldout{opacity:.45;cursor:not-allowed}
+.item .badge{font-size:12px;color:var(--danger)}
+.bar{position:fixed;left:0;right:0;bottom:0;z-index:20;padding:10px 16px calc(10px + env(safe-area-inset-bottom,0px));
+  background:rgba(236,239,241,.92);backdrop-filter:blur(8px);border-top:1px solid var(--line)}
+.bar .in{max-width:1080px;margin:0 auto;display:flex;gap:10px;align-items:center}
+.bar .sum{font-weight:700;font-size:18px;font-variant-numeric:tabular-nums}
+.og{margin:14px 0 4px}
+.og-h{display:flex;gap:8px;align-items:baseline}
+.og-h b{font-size:15px}
+.req{font-size:12px;color:var(--danger)}
+.opts{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.opt{border:1px solid var(--line);border-radius:10px;padding:7px 12px;background:var(--surface);font-size:15px}
+.opt[aria-pressed=true]{border-color:var(--accent);background:var(--accent-soft);color:var(--ink);font-weight:600}
+.opt small{color:var(--ink-soft)}
+.qty{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.qty button{border:0;background:var(--surface-2);width:38px;height:38px;font-size:20px}
+.qty span{min-width:42px;text-align:center;font-weight:700}
+.line{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+.line:last-child{border-bottom:0}
+.line .t{flex:1;min-width:0}
+.line .o{color:var(--ink-soft);font-size:13px}
+.mine .order{border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.mine .order + .order{margin-top:10px}
+.toast{bottom:calc(92px + env(safe-area-inset-bottom,0px))}
+</style>
+</head>
+<body>
+<div class="wrap" id="app">
+  <div class="empty" id="loading">載入中…</div>
+</div>
+<div class="bar" id="bar" hidden>
+  <div class="in">
+    <div class="grow"><div class="muted small" id="barWho"></div><div class="sum" id="barSum">$0</div></div>
+    <button class="btn" id="barCart">購物車 <span id="barCount">0</span></button>
+    <button class="btn primary big" id="barSubmit">送出訂單</button>
+  </div>
+</div>
+
+<dialog id="dlgItem"></dialog>
+<dialog id="dlgCart"></dialog>
+<div class="toast" id="toast" hidden></div>
+
+<script type="module">
+import { $, $$, esc, money, uid, priceLine, optText, validateSelection, isOpen, fmtTime } from "./core.js";
+
+const app = $("#app");
+const params = new URLSearchParams(location.search);
+const code = (params.get("g") || "").trim();
+let fb, user, group = null, myOrders = [];
+let cart = [], editing = null; // editing = 正在修改的訂單 {id, createdAt}
+let tickTimer;
+
+function toast(msg, ms = 2600) {
+  const t = $("#toast"); t.textContent = msg; t.hidden = false;
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), ms);
+}
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+
+function fail(title, msg) {
+  app.innerHTML = `<div class="card" style="margin-top:40px;text-align:center"><h2>${esc(title)}</h2><p class="muted">${esc(msg)}</p></div>`;
+  $("#bar").hidden = true;
+}
+
+async function boot() {
+  if (!code) return fail("找不到團購", "請使用團主傳給你的點餐連結開啟。");
+  try {
+    fb = await import("./fb.js");
+  } catch (e) {
+    return fail("無法連線", "載入點餐系統失敗，請檢查網路後重新整理。");
+  }
+  try {
+    user = await fb.ensureAnon();
+  } catch (e) {
+    return fail("無法連線", "登入點餐系統失敗：" + (e.code || e.message));
+  }
+  fb.watchGroup(code, (g) => {
+    if (!g) return fail("找不到團購", "這個點餐連結不存在，或已經被團主刪除了。");
+    const first = !group;
+    group = g;
+    applyTheme();
+    if (first) {
+      restoreDraft();
+      fb.watchMyOrders(code, user.uid, (list) => { myOrders = list.sort((a, b) => a.createdAt - b.createdAt); renderMine(); },
+        (e) => console.warn(e));
+    }
+    render();
+  });
+}
+
+function applyTheme() {
+  if (group.color) document.documentElement.style.setProperty("--accent", group.color);
+  document.title = `${group.title || group.menu?.name || "線上點餐"}｜點餐`;
+}
+
+/* ---------- 版面 ---------- */
+function render() {
+  const m = group.menu || {};
+  const open = isOpen(group);
+  const catsWithItems = (m.categories || []).filter((c) => (m.items || []).some((i) => i.categoryId === c.id));
+  const name = LS.get("order-name", "");
+  app.innerHTML = `
+    <section class="hero">
+      <h1>${esc(group.title || m.name || "線上點餐")}</h1>
+      <div class="meta">${esc(m.name || "")}${m.phone ? "　☎ " + esc(m.phone) : ""}</div>
+      ${group.deadline ? `<div class="countdown" id="cd"></div>` : ""}
+      ${group.note || m.note ? `<div class="note">${esc(group.note || m.note)}</div>` : ""}
+    </section>
+
+    ${open ? `
+    <section class="card who">
+      <label class="f" for="who">訂購人姓名</label>
+      <input type="text" id="who" maxlength="30" placeholder="例如：4F 睿筠" value="${esc(editing ? editing.name : name)}" autocomplete="name">
+      <div class="muted small" style="margin-top:6px">幫同事點的話，把名字改成同事的名字再送出，就會變成另一筆訂單。</div>
+      <div id="again"></div>
+    </section>` : `
+    <section class="card who"><h2>${group.status === "closed" ? "團主已關閉點餐" : "已超過點餐截止時間"}</h2>
+      <p class="muted" style="margin:0">下方可以查看你已送出的訂單。</p></section>`}
+
+    <section class="card mine" id="mine" hidden></section>
+
+    ${open ? `
+    <nav class="cats"><div class="tabs" id="catTabs">
+      ${catsWithItems.map((c, i) => `<button type="button" data-cat="${c.id}" aria-pressed="${i === 0}">${esc(c.name)}</button>`).join("")}
+    </div></nav>
+    <div id="menuList">
+      ${catsWithItems.map((c) => `
+        <h3 class="cat-title" id="cat-${c.id}">${esc(c.name)}</h3>
+        <div class="items">
+          ${(m.items || []).filter((i) => i.categoryId === c.id).map((i) => `
+            <button type="button" class="item ${i.soldOut ? "soldout" : ""}" data-item="${i.id}" ${i.soldOut ? "disabled" : ""}>
+              <span class="nm">${esc(i.name)}</span>
+              ${i.desc ? `<span class="ds">${esc(i.desc)}</span>` : ""}
+              <span class="row"><span class="pr">${money(i.price)}</span>${i.soldOut ? `<span class="badge right">已售完</span>` : ""}</span>
+            </button>`).join("")}
+        </div>`).join("") || `<div class="empty">團主還沒有設定菜單</div>`}
+    </div>` : ""}
+  `;
+  if (open) {
+    $("#who").addEventListener("input", (e) => { if (!editing) LS.set("order-name", e.target.value.trim()); updateBar(); });
+    $$("#menuList .item").forEach((b) => b.addEventListener("click", () => openItem(b.dataset.item)));
+    $$("#catTabs button").forEach((b) => b.addEventListener("click", () => {
+      $$("#catTabs button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+      $("#cat-" + b.dataset.cat).scrollIntoView({ behavior: "smooth", block: "start" });
+    }));
+    renderAgain();
+  }
+  renderMine();
+  updateBar();
+  tick();
+}
+
+function tick() {
+  clearInterval(tickTimer);
+  const el = $("#cd"); if (!el) return;
+  const upd = () => {
+    const left = group.deadline - Date.now();
+    if (left <= 0) { el.textContent = "已截止"; clearInterval(tickTimer); if (!tick.done) { tick.done = true; render(); } return; }
+    const h = Math.floor(left / 3600000), mm = Math.floor(left % 3600000 / 60000), s = Math.floor(left % 60000 / 1000);
+    el.textContent = `截止 ${fmtTime(group.deadline)}　剩 ${h ? h + " 小時 " : ""}${mm} 分 ${String(s).padStart(2, "0")} 秒`;
+  };
+  upd(); tickTimer = setInterval(upd, 1000);
+}
+
+/* ---------- 單品對話框 ---------- */
+function openItem(itemId, editIndex = -1) {
+  const m = group.menu; const item = m.items.find((i) => i.id === itemId); if (!item) return;
+  const prev = editIndex >= 0 ? cart[editIndex] : null;
+  const sel = {};
+  for (const o of prev?.options || []) (sel[o.groupId] ||= []).push(o.optionId);
+  let qty = prev?.qty || 1;
+  const groups = (item.optionGroupIds || []).map((id) => m.optionGroups.find((g) => g.id === id)).filter(Boolean);
+  // 單選且必選：預設選第一個
+  groups.forEach((g) => { if (g.type !== "multi" && g.required && !(sel[g.id] || []).length && g.options[0]) sel[g.id] = [g.options[0].id]; });
+  const d = $("#dlgItem");
+  d.innerHTML = `
+    <form method="dialog">
+      <div class="dlg-head"><div class="grow"><h3>${esc(item.name)}</h3><div class="muted">${money(item.price)}${item.desc ? "　" + esc(item.desc) : ""}</div></div>
+        <button class="btn ghost" value="cancel" aria-label="關閉">✕</button></div>
+      <div class="dlg-body">
+        ${groups.map((g) => `
+          <div class="og" data-g="${g.id}">
+            <div class="og-h"><b>${esc(g.name)}</b>${g.required ? `<span class="req">必選</span>` : ""}
+              <span class="muted small">${g.type === "multi" ? (g.max ? `可複選，最多 ${g.max} 項` : "可複選") : "單選"}</span></div>
+            <div class="opts">${g.options.map((o) => `<button type="button" class="opt" data-o="${o.id}" aria-pressed="${(sel[g.id] || []).includes(o.id)}">${esc(o.name)}${o.price ? ` <small>+${o.price}</small>` : ""}</button>`).join("")}</div>
+          </div>`).join("")}
+        <div class="og"><div class="og-h"><b>備註</b><span class="muted small">選填</span></div>
+          <input type="text" id="lineNote" maxlength="60" placeholder="例如：不要香菜" value="${esc(prev?.note || "")}" style="margin-top:8px"></div>
+        <div class="og row"><b>數量</b><div class="qty"><button type="button" id="qm" aria-label="減少">−</button><span id="qv">${qty}</span><button type="button" id="qp" aria-label="增加">＋</button></div></div>
+        <div class="req" id="itemErr" style="font-size:14px;min-height:1.2em"></div>
+      </div>
+      <div class="dlg-foot"><div class="grow sum" id="itemSum"></div>
+        <button type="button" class="btn primary big" id="itemAdd">${prev ? "更新" : "加入購物車"}</button></div>
+    </form>`;
+  const calc = () => {
+    const line = { itemId, qty, options: Object.entries(sel).flatMap(([g, os]) => os.map((o) => ({ groupId: g, optionId: o }))) };
+    $("#itemSum", d).textContent = money(priceLine(m, line).subtotal);
+    return line;
+  };
+  $$(".og[data-g]", d).forEach((box) => {
+    const g = groups.find((x) => x.id === box.dataset.g);
+    $$(".opt", box).forEach((b) => b.addEventListener("click", () => {
+      const cur = sel[g.id] || [];
+      const id = b.dataset.o;
+      if (g.type === "multi") {
+        if (cur.includes(id)) sel[g.id] = cur.filter((x) => x !== id);
+        else if (g.max && cur.length >= g.max) { $("#itemErr", d).textContent = `「${g.name}」最多選 ${g.max} 項`; return; }
+        else sel[g.id] = [...cur, id];
+      } else {
+        sel[g.id] = cur.includes(id) && !g.required ? [] : [id];
+      }
+      $("#itemErr", d).textContent = "";
+      $$(".opt", box).forEach((x) => x.setAttribute("aria-pressed", String((sel[g.id] || []).includes(x.dataset.o))));
+      calc();
+    }));
+  });
+  $("#qm", d).onclick = () => { qty = Math.max(1, qty - 1); $("#qv", d).textContent = qty; calc(); };
+  $("#qp", d).onclick = () => { qty = Math.min(50, qty + 1); $("#qv", d).textContent = qty; calc(); };
+  $("#itemAdd", d).onclick = () => {
+    const err = validateSelection(m, item, sel);
+    if (err) { $("#itemErr", d).textContent = err; return; }
+    const line = calc(); line.note = $("#lineNote", d).value.trim();
+    if (prev) cart[editIndex] = line; else cart.push(line);
+    saveDraft(); d.close(); updateBar();
+    toast(prev ? "已更新" : `已加入：${item.name}`);
+    if (editIndex >= 0) openCart();
+  };
+  calc();
+  d.showModal();
+}
+
+/* ---------- 購物車 ---------- */
+function cartTotal() { return cart.reduce((s, l) => s + priceLine(group.menu, l).subtotal, 0); }
+function updateBar() {
+  const open = group && isOpen(group);
+  const bar = $("#bar");
+  bar.hidden = !open || (!cart.length && !editing);
+  if (bar.hidden) return;
+  const n = cart.reduce((s, l) => s + (l.qty || 1), 0);
+  $("#barCount").textContent = n;
+  $("#barSum").textContent = money(cartTotal());
+  const who = ($("#who")?.value || "").trim();
+  $("#barWho").textContent = editing ? `正在修改「${editing.name}」的訂單` : who ? `訂購人：${who}` : "還沒填姓名";
+  $("#barSubmit").textContent = editing ? "更新訂單" : "送出訂單";
+}
+$("#barCart").onclick = () => openCart();
+$("#barSubmit").onclick = () => submit();
+
+function openCart() {
+  const m = group.menu; const d = $("#dlgCart");
+  d.innerHTML = `
+    <form method="dialog">
+      <div class="dlg-head"><h3 class="grow">購物車${editing ? `（修改中：${esc(editing.name)}）` : ""}</h3><button class="btn ghost" value="cancel" aria-label="關閉">✕</button></div>
+      <div class="dlg-body">
+        ${cart.length ? cart.map((l, i) => { const p = priceLine(m, l); return `
+          <div class="line"><div class="t"><div><b>${esc(p.label)}</b> × ${p.qty}</div>
+            ${p.opts.length ? `<div class="o">${esc(optText(p.opts))}</div>` : ""}${p.note ? `<div class="o">備註：${esc(p.note)}</div>` : ""}</div>
+            <div style="text-align:right"><div class="num">${money(p.subtotal)}</div>
+              <button type="button" class="btn sm ghost" data-edit="${i}">修改</button><button type="button" class="btn sm ghost danger" data-del="${i}">刪除</button></div></div>`; }).join("")
+          : `<div class="empty">購物車是空的${editing ? "，送出後這筆訂單會被刪除" : ""}</div>`}
+      </div>
+      <div class="dlg-foot">
+        ${editing ? `<button type="button" class="btn ghost" id="cancelEdit">放棄修改</button>` : ""}
+        <div class="grow sum" style="text-align:right">合計 ${money(cartTotal())}</div>
+        <button type="button" class="btn primary" id="cartSubmit">${editing ? "更新訂單" : "送出訂單"}</button></div>
+    </form>`;
+  $$("[data-del]", d).forEach((b) => b.onclick = () => { cart.splice(+b.dataset.del, 1); saveDraft(); updateBar(); openCart(); });
+  $$("[data-edit]", d).forEach((b) => b.onclick = () => { d.close(); openItem(cart[+b.dataset.edit].itemId, +b.dataset.edit); });
+  $("#cartSubmit", d).onclick = () => { d.close(); submit(); };
+  const ce = $("#cancelEdit", d); if (ce) ce.onclick = () => { editing = null; cart = []; saveDraft(); d.close(); render(); };
+  if (!d.open) d.showModal();
+}
+
+async function submit() {
+  if (!isOpen(group)) return toast("已經截止了，無法送出");
+  const name = editing ? editing.name : ($("#who")?.value || "").trim();
+  if (!name) { toast("請先填寫訂購人姓名"); $("#who")?.focus(); return; }
+  if (!cart.length && !editing) return toast("購物車是空的");
+  const btn = $("#barSubmit"); btn.disabled = true;
+  try {
+    if (editing && !cart.length) {
+      await fb.deleteOrder(code, editing.id);
+      toast("訂單已刪除");
+    } else {
+      await fb.saveOrder(code, { id: editing?.id, createdAt: editing?.createdAt, owner: user.uid, name, items: cart, note: "" });
+      LS.set("again-" + (group.menu?.name || code), { items: cart, at: Date.now() });
+      toast(editing ? "訂單已更新 ✅" : "訂單已送出 ✅");
+    }
+    cart = []; editing = null; saveDraft(); render();
+    $("#mine")?.scrollIntoView({ behavior: "smooth" });
+  } catch (e) {
+    console.error(e);
+    toast(e.code === "permission-denied" ? "送出失敗：可能已經截止，或團主已關閉點餐" : "送出失敗，請再試一次");
+  } finally { btn.disabled = false; }
+}
+
+/* ---------- 我的訂單 ---------- */
+function renderMine() {
+  const box = $("#mine"); if (!box || !group) return;
+  renderAgain();
+  if (!myOrders.length) { box.hidden = true; return; }
+  const m = group.menu; const open = isOpen(group);
+  box.hidden = false;
+  box.innerHTML = `<h2>我送出的訂單</h2>` + myOrders.map((o) => {
+    const total = (o.items || []).reduce((s, l) => s + priceLine(m, l).subtotal, 0);
+    return `<div class="order"><div class="row"><b>${esc(o.name)}</b>
+      <span class="pill ${o.paid ? "paid" : "unpaid"}">${o.paid ? "已付款" : "未付款"}</span>
+      <b class="right num">${money(total)}</b></div>
+      ${(o.items || []).map((l) => { const p = priceLine(m, l); return `<div class="muted small">・${esc(p.label)} × ${p.qty}${p.opts.length ? "（" + esc(optText(p.opts)) + "）" : ""}${p.note ? "　備註：" + esc(p.note) : ""}　${money(p.subtotal)}</div>`; }).join("")}
+      ${open && !o.paid ? `<div class="row" style="margin-top:8px"><button class="btn sm" data-edit-order="${o.id}">修改</button><button class="btn sm danger" data-del-order="${o.id}">刪除</button></div>` : ""}
+    </div>`;
+  }).join("") + (group.fee || group.discount ? `<p class="muted small" style="margin:10px 0 0">※ 這團有${group.fee ? "運費" : ""}${group.fee && group.discount ? "和" : ""}${group.discount ? "折扣" : ""}，實際應付金額以團主結算為準。</p>` : "");
+  $$("[data-edit-order]", box).forEach((b) => b.onclick = () => {
+    const o = myOrders.find((x) => x.id === b.dataset.editOrder);
+    editing = { id: o.id, name: o.name, createdAt: o.createdAt };
+    cart = JSON.parse(JSON.stringify(o.items || []));
+    render(); openCart();
+  });
+  $$("[data-del-order]", box).forEach((b) => b.onclick = async () => {
+    if (!confirm("確定要刪除這筆訂單嗎？")) return;
+    try { await fb.deleteOrder(code, b.dataset.delOrder); toast("已刪除"); } catch (e) { toast("刪除失敗，可能已經截止"); }
+  });
+}
+
+/* ---------- 再點一次、草稿 ---------- */
+function renderAgain() {
+  const box = $("#again"); if (!box) return;
+  const last = LS.get("again-" + (group.menu?.name || code), null);
+  if (!last || !last.items?.length || cart.length || editing || myOrders.length) { box.innerHTML = ""; return; }
+  // 不同次開團的品項 id 不同，會改用品名對應
+  const usable = remap(last.items);
+  if (!usable.length) { box.innerHTML = ""; return; }
+  box.innerHTML = `<button type="button" class="btn sm" style="margin-top:10px">↺ 再點一次上次在這家的餐點（${fmtTime(last.at)}）</button>`;
+  box.firstChild.onclick = () => { cart = usable; saveDraft(); updateBar(); openCart(); box.innerHTML = ""; };
+}
+function remap(lines) {
+  // 上次的餐點存的是當時的品名與選項名，對應到這次菜單
+  const m = group.menu; const out = [];
+  for (const l of lines) {
+    const ok = m.items.find((i) => i.id === l.itemId) || (l.itemName && m.items.find((i) => i.name === l.itemName));
+    if (!ok || ok.soldOut) continue;
+    const opts = [];
+    for (const o of l.options || []) {
+      const g = m.optionGroups.find((x) => x.id === o.groupId) || (o.groupName && m.optionGroups.find((x) => x.name === o.groupName && ok.optionGroupIds.includes(x.id)));
+      const op = g && (g.options.find((x) => x.id === o.optionId) || g.options.find((x) => x.name === o.optionName));
+      if (g && op) opts.push({ groupId: g.id, optionId: op.id, groupName: g.name, optionName: op.name });
+    }
+    out.push({ itemId: ok.id, itemName: ok.name, qty: l.qty || 1, note: l.note || "", options: opts });
+  }
+  return out;
+}
+function saveDraft() {
+  // 存草稿時一併記下品名，方便「再點一次」對應到下次的菜單
+  const m = group.menu;
+  cart = cart.map((l) => {
+    const it = m.items.find((i) => i.id === l.itemId);
+    return { ...l, itemName: it?.name || l.itemName, options: (l.options || []).map((o) => {
+      const g = m.optionGroups.find((x) => x.id === o.groupId); const op = g?.options.find((x) => x.id === o.optionId);
+      return { groupId: o.groupId, optionId: o.optionId, groupName: g?.name || o.groupName, optionName: op?.name || o.optionName };
+    }) };
+  });
+  if (!editing) LS.set("draft-" + code, cart);
+}
+function restoreDraft() { const d = LS.get("draft-" + code, []); if (Array.isArray(d)) cart = d.filter((l) => group.menu.items.some((i) => i.id === l.itemId)); }
+
+boot();
+</script>
+</body>
+</html>
