@@ -98,7 +98,21 @@ export const deleteOrder = (code, id) => deleteDoc(doc(db, "groups", code, "orde
 export const setPaid = (code, id, paid) => updateDoc(doc(db, "groups", code, "orders", id), { paid });
 
 /* ---------- AI 菜單辨識（只有後台會載入） ---------- */
+export const RECAPTCHA_SITE_KEY = "6LdxBz4uAAAAADEUnK5MkD5Pg-rKiamOb37EwJHi";
+let appCheckReady = null;
+function ensureAppCheck() {
+  // App Check 只在後台使用 AI 辨識時才啟動，前台點餐不受影響
+  if (!appCheckReady) {
+    appCheckReady = import("https://www.gstatic.com/firebasejs/13.4.0/firebase-app-check.js").then(
+      ({ initializeAppCheck, ReCaptchaEnterpriseProvider }) =>
+        initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(RECAPTCHA_SITE_KEY), isTokenAutoRefreshEnabled: true })
+    );
+  }
+  return appCheckReady;
+}
+
 export async function aiReadMenu(files, prompt, models) {
+  await ensureAppCheck();
   const { getAI, getGenerativeModel, GoogleAIBackend } = await import("https://www.gstatic.com/firebasejs/13.4.0/firebase-ai.js");
   const ai = getAI(app, { backend: new GoogleAIBackend() });
   const parts = [{ text: prompt }];
